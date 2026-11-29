@@ -14,6 +14,8 @@ from typing import Any
 from arcreel_market_core.validation_messages import ValidationMessage
 from lib.infra.validation_messages import ValidationResult
 from lib.project.asset_rename import (
+    owns_named_file,
+    removed_owned_original_images,
     renamed_file_stem,
     rewrite_entry_paths,
     rewrite_payload_references,
@@ -212,6 +214,10 @@ class TestRenamedFileStem:
         assert renamed_file_stem("商品A_3", "商品A", "爆款", allow_sequence=True) == "爆款_3"
         assert renamed_file_stem("商品A_x", "商品A", "爆款", allow_sequence=True) is None
 
+    def test_sequence_rejects_non_ascii_digits(self) -> None:
+        assert renamed_file_stem("Mug_²", "Mug", "Cup", allow_sequence=True) is None
+        assert not owns_named_file(ASSET_SPECS["product"], "Mug", "products/refs/Mug_².png")
+
     def test_sequence_mode_rejects_stem_equal_to_name(self) -> None:
         """序号目录里的文件都是 ``名_<n>``，stem 恰好等于资产名的文件属于别人。"""
         assert renamed_file_stem("商品A", "商品A", "爆款", allow_sequence=True) is None
@@ -226,6 +232,27 @@ class TestRenamedFileStem:
     def test_sequence_mode_matches_nfd_stem(self) -> None:
         nfd = unicodedata.normalize("NFD", "café_2")
         assert renamed_file_stem(nfd, "café", "x", allow_sequence=True) == "x_2"
+
+
+def test_original_cleanup_preserves_sheet_alias_and_ignores_parent_traversal() -> None:
+    spec = ASSET_SPECS["product"]
+    before = {
+        "reference_images": [
+            r"products\refs\Mug_1.png",
+            "products/refs/./Mug_2.png",
+            "products/refs/tmp/../Mug_3.png",
+        ]
+    }
+    after = {spec.sheet_field: "products/refs/./Mug_1.png"}
+    assert removed_owned_original_images(spec, "Mug", before, after) == ["products/refs/Mug_2.png"]
+
+
+def test_original_cleanup_compares_unicode_aliases_and_returns_stored_spelling() -> None:
+    spec = ASSET_SPECS["product"]
+    kept = "products/refs/café_1.png"
+    removed = unicodedata.normalize("NFD", "products/refs/café_2.png")
+    before = {"reference_images": [unicodedata.normalize("NFD", kept), removed]}
+    assert removed_owned_original_images(spec, "café", before, {spec.sheet_field: kept}) == [removed]
 
 
 def test_entry_paths_and_files_for_name_ending_in_digits(tmp_path: Path) -> None:

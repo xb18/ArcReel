@@ -911,7 +911,7 @@ def _promote_trash_media_locator_sync(item: RemoteContentItem, data: bytes) -> P
         if target_rec.get(CONTENT_DIGEST) != item.digest:
             return PromoteResult(promoted=False)
 
-        _, conflict = _place_verified_bytes(target, data, item.digest)
+        written, conflict = _place_verified_bytes(target, data, item.digest)
         target_rec.pop(STORAGE, None)
         existing_files = list(raw.get("files") or [])
         if not target.is_symlink() and target.is_file():
@@ -919,6 +919,8 @@ def _promote_trash_media_locator_sync(item: RemoteContentItem, data: bytes) -> P
             recorded_size = int(raw.get("size") or 0)
             if media_path not in existing_files:
                 raw["files"] = [*existing_files, media_path]
+                raw["size"] = recorded_size + file_size
+            elif written:
                 raw["size"] = recorded_size + file_size
             else:
                 raw["size"] = max(recorded_size, file_size)

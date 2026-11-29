@@ -150,6 +150,13 @@ def _entry_from_media_locator(locator: MediaLocator) -> ProjectMediaEntry:
     )
 
 
+def ensure_project_media_store(project_path: Path) -> SQLiteHistory:
+    """确保项目本地 SQLite 元数据库已就绪（供复合写入事务在进入项目日志与回滚作用域前调用）。"""
+    root = Path(project_path)
+    with project_metadata_lock(root, journal=False):
+        return _ensure_sqlite_history_ready(root)
+
+
 def get_unversioned_media_locator(project_path: Path, relative_path: str) -> MediaLocator | None:
     """按项目内规范相对路径查询单条无版本媒体存储定位；不触发远端访问。"""
     return SQLiteHistory(Path(project_path)).get_media_locator(relative_path)
@@ -439,6 +446,7 @@ __all__ = [
     "MediaAuthoritySource",
     "commit_unversioned_media_bytes",
     "commit_unversioned_media_file",
+    "ensure_project_media_store",
     "get_project_media",
     "get_unversioned_media_locator",
     "list_project_media",

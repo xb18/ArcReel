@@ -42,6 +42,7 @@ from lib.project.asset_rename import (
     AssetRenameHistoryCollisionError,
     AssetRenameNotFoundError,
     foreign_named_file_field,
+    removed_owned_original_images,
 )
 from lib.project.asset_types import (
     ALIASES_FIELD,
@@ -289,24 +290,16 @@ def build_asset_router(
         try:
 
             def _sync() -> tuple[dict[str, Any], bool, Any]:
+                import copy
+
                 manager = pm_getter()
                 project_dir = manager.get_project_path(project_name)
                 removed_remote = False
 
-                def _originals(entry: Mapping[str, Any]) -> set[str]:
-                    found: set[str] = set()
-                    for field in spec.original_image_fields:
-                        value = entry.get(field)
-                        if isinstance(value, str) and value:
-                            found.add(value)
-                        elif isinstance(value, list):
-                            found.update(item for item in value if isinstance(item, str) and item)
-                    return found
-
                 def _mutate(entry: dict) -> None:
                     nonlocal removed_remote
                     _require_owned_files(spec, entry_name, entry, req)
-                    before_originals = _originals(entry)
+                    before_snapshot = copy.deepcopy(entry)
                     image_changed = any(
                         req.get(field) is not None and req[field] != entry.get(field) for field in image_fields
                     )
@@ -329,7 +322,7 @@ def build_asset_router(
                                 record_asset_aliases(entry, req[field], asset_name=entry_name)
                                 continue
                             entry[field] = req[field]
-                    for rel in before_originals - _originals(entry):
+                    for rel in removed_owned_original_images(spec, entry_name, before_snapshot, entry):
                         locator = get_unversioned_media_locator(project_dir, rel)
                         if locator is not None and locator.stored is not None:
                             removed_remote = True

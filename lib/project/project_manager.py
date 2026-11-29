@@ -83,6 +83,7 @@ from lib.project.asset_rename import (
     AssetRenameReport,
     owns_named_file,
     plan_asset_file_renames,
+    removed_owned_original_images,
     rewrite_entry_paths,
     rewrite_grid_reference_images,
     rewrite_payload_references,
@@ -2150,16 +2151,6 @@ class ProjectManager:
         removed_originals: list[str] = []
         result: dict[str, Any] = {}
 
-        def _original_paths(entry: Mapping[str, Any]) -> set[str]:
-            found: set[str] = set()
-            for field_name in spec.original_image_fields:
-                value = entry.get(field_name)
-                if isinstance(value, str) and value:
-                    found.add(value)
-                elif isinstance(value, list):
-                    found.update(item for item in value if isinstance(item, str) and item)
-            return found
-
         def _mutate(project: dict) -> None:
             nonlocal canonical_name, sheet_path_changed
             bucket = project.get(spec.bucket_key)
@@ -2170,11 +2161,11 @@ class ProjectManager:
             if not isinstance(entry, dict):
                 raise ValueError(f"project asset {spec.bucket_key}/{key} must be an object")
             previous_sheet_path = entry.get(spec.sheet_field)
-            previous_originals = _original_paths(entry)
+            before_snapshot = copy.deepcopy(entry)
             mutate_fn(entry)
             canonical_name = key
             sheet_path_changed = entry.get(spec.sheet_field) != previous_sheet_path
-            removed_originals[:] = sorted(previous_originals - _original_paths(entry))
+            removed_originals[:] = removed_owned_original_images(spec, canonical_name, before_snapshot, entry)
             result.update(entry)
 
         def _reconcile_claim(_project_file: Path) -> None:
@@ -2191,8 +2182,7 @@ class ProjectManager:
             if canonical_name is None or not removed_originals:
                 return
             for rel in removed_originals:
-                if owns_named_file(spec, canonical_name, rel):
-                    remove_unversioned_media(project_dir, rel, remove_local_file=True)
+                remove_unversioned_media(project_dir, rel, remove_local_file=True)
 
         def _commit(project_file: Path) -> None:
             _reconcile_claim(project_file)

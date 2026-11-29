@@ -62,6 +62,7 @@ from lib.material.global_library import ensure_global_image
 from lib.material.project_media import (
     commit_unversioned_media_bytes,
     commit_unversioned_media_file,
+    ensure_project_media_store,
     get_unversioned_media_locator,
     list_unversioned_media_locators,
     project_media_path_occupied,
@@ -69,11 +70,10 @@ from lib.material.project_media import (
 )
 from lib.material.storage import normalize_media_extension
 from lib.material.work_files import ensure_work_file, hold_work_file
-from lib.project.asset_rename import owns_named_file, renamed_file_stem
+from lib.project.asset_rename import owns_named_file, product_ref_sequence, removed_owned_original_images
 from lib.project.asset_types import (
     ASSET_SPECS,
     GLOBAL_LIBRARY_ASSET_TYPES,
-    normalize_asset_name,
     resolve_asset_key,
     validate_asset_name,
 )
@@ -154,8 +154,7 @@ def is_style_reference_path(rel: object) -> bool:
 def invalidate_pending_style_upload(project_dir: Path) -> None:
     """清除在途风格图上传标记（调用方持项目锁），使较早的慢分析请求在提交时判为已过时。"""
     marker = project_dir / STYLE_UPLOAD_MARKER
-    with suppress(OSError):
-        marker.unlink()  # hard-delete: temp -- 风格配置更新时作废在途上传标记
+    marker.unlink(missing_ok=True)  # hard-delete: temp -- 风格配置更新时作废在途上传标记
 
 
 def _style_state_snapshot(project: Mapping[str, object]) -> tuple[object, object, object, object]:
@@ -168,12 +167,13 @@ def _style_state_snapshot(project: Mapping[str, object]) -> tuple[object, object
 
 
 def _extract_product_ref_seq(stem: str, product_name: str) -> int | None:
-    matched = renamed_file_stem(stem, product_name, product_name, allow_sequence=True)
-    if matched is None:
+    suffix = product_ref_sequence(stem, product_name)
+    if suffix is None:
         return None
-    prefix = f"{normalize_asset_name(product_name)}_"
-    suffix = normalize_asset_name(matched).removeprefix(prefix)
-    return int(suffix) if suffix.isdigit() else None
+    try:
+        return int(suffix.lstrip("0") or "0")
+    except ValueError:
+        return None
 
 
 def _allocate_product_ref_path(
@@ -199,7 +199,7 @@ def _allocate_product_ref_path(
                 occupied_seqs.add(seq)
     for raw_ref in existing_refs:
         if isinstance(raw_ref, str) and owns_named_file(spec, product_name, raw_ref):
-            seq = _extract_product_ref_seq(PurePosixPath(raw_ref).stem, product_name)
+            seq = _extract_product_ref_seq(PurePosixPath(raw_ref.replace("\\", "/")).stem, product_name)
             if seq is not None:
                 occupied_seqs.add(seq)
     seq = 1
@@ -598,6 +598,7 @@ async def upload_file(
                 normalized_ext = normalize_media_extension(ext or ".png")
 
             if upload_type in _UNVERSIONED_IMAGE_UPLOAD_TYPES:
+                ensure_project_media_store(project_dir)
                 with project_metadata_lock(project_dir):
                     project = manager.load_project(project_name)
                     if upload_type == "product_ref":
@@ -643,30 +644,22 @@ async def upload_file(
                         relative_path = "/".join((*spec.subdir, filename))
                         characters_bucket = project.get("characters")
                         key = resolve_asset_key(characters_bucket, name) if name else None
-                        old_ref: str | None = None
+                        removed_refs: list[str] = []
                         if isinstance(characters_bucket, dict) and key is not None:
-                            raw_old = characters_bucket[key].get("reference_image")
-                            if isinstance(raw_old, str) and raw_old:
-                                old_ref = raw_old
+                            entry = characters_bucket[key]
+                            removed_refs = removed_owned_original_images(
+                                ASSET_SPECS["character"], key, entry, {**entry, "reference_image": relative_path}
+                            )
                         existing_target_locator = get_unversioned_media_locator(project_dir, relative_path)
                         if existing_target_locator is not None and existing_target_locator.stored is not None:
                             displaced_remote = True
-                        old_ref_to_remove = (
-                            old_ref
-                            if old_ref is not None
-                            and old_ref != relative_path
-                            and key is not None
-                            and owns_named_file(ASSET_SPECS["character"], key, old_ref)
-                            else None
-                        )
                         tx_paths = [project_dir / ProjectManager.PROJECT_FILE, project_dir / relative_path]
-                        if old_ref_to_remove is not None:
-                            tx_paths.append(project_dir / old_ref_to_remove)
+                        tx_paths.extend(project_dir / rel for rel in removed_refs)
                         with project_change_source("webui"), formal_write_transaction(*tx_paths):
                             commit_unversioned_media_bytes(
                                 project_dir, relative_path, content, extension=normalized_ext
                             )
-                            if old_ref_to_remove is not None:
+                            for old_ref_to_remove in removed_refs:
                                 removed_old = remove_unversioned_media(
                                     project_dir, old_ref_to_remove, remove_local_file=True
                                 )
@@ -1098,7 +1091,7 @@ async def list_project_files(project_name: str, _t: Translator):
 
     except FileNotFoundError as exc:
         raise NotFoundError("project_not_found", name=project_name) from exc
-    except (HTTPException, ApiError):
+    except HTTPException:
         raise
     except Exception as exc:
         logger.exception("请求处理失败")
@@ -1209,7 +1202,7 @@ async def update_source_file(
         raise source_file_change_http_error(exc, _t) from exc
     except FileNotFoundError as exc:
         raise NotFoundError("project_not_found", name=project_name) from exc
-    except (HTTPException, ApiError):
+    except HTTPException:
         raise
     except Exception as exc:
         logger.exception("请求处理失败")
@@ -1261,7 +1254,7 @@ async def delete_source_file(project_name: str, filename: str, _t: Translator, r
         raise episode_source_http_error(exc, _t, filename=filename) from exc
     except FileNotFoundError as exc:
         raise NotFoundError("project_not_found", name=project_name) from exc
-    except (HTTPException, ApiError):
+    except HTTPException:
         raise
     except Exception as exc:
         logger.exception("请求处理失败")
@@ -1336,6 +1329,7 @@ async def upload_style_image(project_name: str, _t: Translator, file: UploadFile
             manager = get_project_manager()
             project_file = project_dir / ProjectManager.PROJECT_FILE
 
+            ensure_project_media_store(project_dir)
             with project_metadata_lock(project_dir):
                 current_project = manager.load_project(project_name)
                 if (

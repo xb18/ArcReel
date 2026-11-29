@@ -9,11 +9,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import portalocker
 import pytest
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.testclient import TestClient
@@ -33,6 +35,7 @@ from lib.material.formal_objects import (
     sweep_formal_objects,
 )
 from lib.material.project_media import get_unversioned_media_locator, list_unversioned_media_locators
+from lib.material.remote_holders import ActiveProjectsHolder
 from lib.material.work_files import cleanup_work_cache
 from lib.project.data_validator import DataValidator
 from lib.project.project_manager import ProjectManager
@@ -440,23 +443,22 @@ def test_four_unversioned_media_types_full_remote_lifecycle(
 def test_legacy_local_unversioned_images_remain_readable_without_forced_migration(media_env: _Env) -> None:
     """开启对象存储前已存在于本地的无版本图片保持原位可读，不强制批量搬迁。"""
     legacy_png = _img_bytes("PNG", (11, 22, 33))
-    resp = media_env.client.post(
-        "/api/v1/projects/demo/upload/character_ref?name=Alice",
-        files={"file": ("legacy.png", legacy_png, "image/png")},
-    )
-    assert resp.status_code == 200
-    rel = resp.json()["path"]
+    rel = "characters/refs/Alice.png"
+    path = media_env.project_dir / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(legacy_png)
+    media_env.pm.update_project("demo", lambda p: p["characters"]["Alice"].update(reference_image=rel))
+    assert get_unversioned_media_locator(media_env.project_dir, rel) is None
 
     media_env.enable_object_storage()
-    locator = get_unversioned_media_locator(media_env.project_dir, rel)
-    assert locator is not None
-    assert locator.stored is None
     assert not media_env.bucket.objects
     assert media_env.evict_all_cache() == 0
     assert (media_env.project_dir / rel).read_bytes() == legacy_png
     preview = media_env.client.get(f"/api/v1/files/demo/{rel}")
     assert preview.status_code == 200
     assert preview.content == legacy_png
+    assert get_unversioned_media_locator(media_env.project_dir, rel) is None
+    assert not media_env.bucket.objects
 
 
 def test_product_ref_sequence_does_not_collide_after_cache_eviction(media_env: _Env) -> None:
@@ -1040,3 +1042,457 @@ def test_four_unversioned_media_types_and_trash_converge_to_local_on_bucket_swit
     assert restore_resp.status_code == 200, restore_resp.text
     restored_path = restore_resp.json()["object"]["path"]
     assert (media_env.project_dir / restored_path).read_bytes() == trashed_expected
+
+
+def test_clearing_or_replacing_character_ref_pointing_to_sheet_preserves_active_sheet(media_env: _Env) -> None:
+    """角色 reference_image 指向当前正式角色图时，清除或重新上传原图绝不删除仍在使用的角色图。"""
+    sheet_bytes = _img_bytes("PNG", (30, 140, 210))
+    ref_bytes = _img_bytes("PNG", (210, 140, 30))
+
+    sheet_upload = media_env.client.post(
+        "/api/v1/projects/demo/upload/character?name=Alice",
+        files={"file": ("alice_sheet.png", sheet_bytes, "image/png")},
+    )
+    assert sheet_upload.status_code == 200, sheet_upload.text
+    sheet_path = media_env.project_dir / "characters/Alice.png"
+    assert sheet_path.is_file()
+
+    def _point_ref_to_sheet(project: dict[str, Any]) -> None:
+        project["characters"]["Alice"]["reference_image"] = "characters/Alice.png"
+
+    media_env.pm.update_project("demo", _point_ref_to_sheet)
+
+    clear_resp = media_env.client.patch(
+        "/api/v1/projects/demo/characters/Alice",
+        json={"reference_image": ""},
+    )
+    assert clear_resp.status_code == 200, clear_resp.text
+    assert sheet_path.is_file()
+    assert sheet_path.read_bytes() == sheet_bytes
+
+    media_env.pm.update_project("demo", _point_ref_to_sheet)
+    replace_resp = media_env.client.post(
+        "/api/v1/projects/demo/upload/character_ref?name=Alice",
+        files={"file": ("alice_new_ref.png", ref_bytes, "image/png")},
+    )
+    assert replace_resp.status_code == 200, replace_resp.text
+    assert sheet_path.is_file()
+    assert sheet_path.read_bytes() == sheet_bytes
+    assert (media_env.project_dir / "characters/refs/Alice.png").is_file()
+
+
+def test_degraded_trash_restore_preserves_evicted_remote_media_when_snapshot_migration_fails(media_env: _Env) -> None:
+    """结构快照迁移在写回 staged media_locator 前失败降级时，仍保留并恢复缓存已清的远端无版本图片。"""
+    media_env.enable_object_storage()
+    ef_bytes = _img_bytes("PNG", (90, 200, 120))
+    assert (
+        media_env.client.post(
+            "/api/v1/projects/demo/shots/E1S01/end-frame/upload?script_file=episode_1.json",
+            files={"file": ("ef.png", ef_bytes, "image/png")},
+        ).status_code
+        == 200
+    )
+    expected_bytes = (media_env.project_dir / "end_frames/scene_E1S01.png").read_bytes()
+    assert media_env.evict_all_cache() == 1
+
+    assert (
+        media_env.client.delete("/api/v1/projects/demo/shots/E1S01/end-frame?script_file=episode_1.json").status_code
+        == 200
+    )
+    records = media_env.client.get("/api/v1/projects/demo/trash").json()["records"]
+    assert len(records) == 1
+    record_id = records[0]["id"]
+
+    import json
+
+    from lib.project import project_trash
+
+    snapshot_dir = project_trash.trash_dir(media_env.project_dir) / record_id / project_trash.SNAPSHOT_DIRNAME
+    snapshot_project = snapshot_dir / "project.json"
+    snapshot_data = json.loads(snapshot_project.read_text(encoding="utf-8"))
+    snapshot_data["schema_version"] = 17
+    snapshot_project.write_text(json.dumps(snapshot_data), encoding="utf-8")
+    (snapshot_dir / "scripts" / "episode_1.json").write_text('{"episode": 1, "segments": [', encoding="utf-8")
+
+    restore_resp = media_env.client.post(f"/api/v1/projects/demo/trash/{record_id}/restore")
+    assert restore_resp.status_code == 200, restore_resp.text
+    body = restore_resp.json()
+    assert body["degraded"] is True
+    assert any(item["path"] == "end_frames/scene_E1S01.png" for item in body["restored"])
+    restored_loc = get_unversioned_media_locator(media_env.project_dir, "end_frames/scene_E1S01.png")
+    assert restored_loc is not None
+    assert restored_loc.stored is not None
+
+    preview = media_env.client.get("/api/v1/files/demo/end_frames/scene_E1S01.png")
+    assert preview.status_code == 200
+    assert preview.content == expected_bytes
+
+
+def test_trash_relocation_adds_newly_materialized_unversioned_image_size(media_env: _Env) -> None:
+    """回收站含已有本地文件与缓存已清远端尾帧时，收敛落盘应累加新物化字节而非取 max。"""
+    conn_id = media_env.enable_object_storage()
+    char_ref_bytes = _img_bytes("PNG", (120, 40, 200), size=(64, 64))
+    assert (
+        media_env.client.post(
+            "/api/v1/projects/demo/upload/character_ref?name=Alice",
+            files={"file": ("alice_ref.png", char_ref_bytes, "image/png")},
+        ).status_code
+        == 200
+    )
+    ref_size = (media_env.project_dir / "characters/refs/Alice.png").stat().st_size
+    assert media_env.evict_all_cache() == 1
+
+    local_sheet = media_env.project_dir / "characters/Alice.png"
+    local_sheet.parent.mkdir(parents=True, exist_ok=True)
+    local_sheet_bytes = _img_bytes("PNG", (40, 180, 90), size=(256, 256)) + (b"\x00" * (ref_size + 1024))
+    local_sheet.write_bytes(local_sheet_bytes)
+    assert len(local_sheet_bytes) > ref_size
+
+    del_resp = media_env.client.delete("/api/v1/projects/demo/characters/Alice")
+    assert del_resp.status_code == 200, del_resp.text
+    before_record = media_env.client.get("/api/v1/projects/demo/trash").json()["records"][0]
+    size_before = before_record["size"]
+    assert size_before >= len(local_sheet_bytes)
+
+    run_resp = media_env.client.post(
+        "/api/v1/object-storage/connection/relocation/run",
+        json={
+            "mode": "delete",
+            "expected_connection_id": conn_id,
+            "delete_remote_objects": True,
+        },
+    )
+    assert run_resp.status_code == 200, run_resp.text
+    after_record = media_env.client.get("/api/v1/projects/demo/trash").json()["records"][0]
+    assert after_record["size"] == size_before + ref_size
+
+
+def test_grid_merge_references_marks_grid_outdated_for_evicted_remote_original(media_env: _Env) -> None:
+    """资产合并计算过期宫格时，被合并方已清缓存的远端原图仍纳入 removed_paths。"""
+    import json
+
+    from lib.project.asset_merge import grid_merge_references
+    from lib.script.grid.models import GridGeneration, ReferenceImage
+
+    media_env.enable_object_storage()
+    ref_bytes = _img_bytes("PNG", (180, 90, 40))
+    assert (
+        media_env.client.post(
+            "/api/v1/projects/demo/upload/character_ref?name=Alice",
+            files={"file": ("alice_ref.png", ref_bytes, "image/png")},
+        ).status_code
+        == 200
+    )
+    assert media_env.evict_all_cache() == 1
+    assert not (media_env.project_dir / "characters/refs/Alice.png").exists()
+
+    grids_dir = media_env.project_dir / "grids"
+    grids_dir.mkdir(parents=True, exist_ok=True)
+    grid_id = "grid_0123456789ab"
+    grid_record = GridGeneration(
+        id=grid_id,
+        episode=1,
+        script_file="episode_1.json",
+        scene_ids=["E1S01"],
+        grid_image_path=f"grids/{grid_id}.png",
+        rows=2,
+        cols=2,
+        cell_count=4,
+        frame_chain=[],
+        status="completed",
+        prompt="test",
+        provider="mock",
+        model="mock",
+        grid_size="2x2",
+        created_at="2026-11-29T00:00:00+00:00",
+        reference_images=[ReferenceImage(name="Alice", path="characters/refs/Alice.png", ref_type="character")],
+    )
+    (grids_dir / f"{grid_id}.json").write_text(json.dumps(grid_record.to_dict()), encoding="utf-8")
+
+    outdated, names = grid_merge_references(media_env.project_dir, "character", "Alice", ())
+    assert grid_id in outdated
+    assert names[grid_id] == ("Alice",)
+
+
+def test_brand_new_project_rolls_back_media_locator_on_compound_write_failure(tmp_path: Path) -> None:
+    """全新尚无 history.sqlite3 的项目经 ensure_project_media_store 进入复合事务后，失败可完整回滚 media_locator。"""
+    from lib.artifacts.formal_write import formal_write_transaction, project_metadata_lock
+    from lib.material.project_media import commit_unversioned_media_bytes, ensure_project_media_store
+
+    pm = ProjectManager(tmp_path / "projects")
+    pm.create_project("fresh")
+    pm.create_project_metadata("fresh", "Fresh", "Anime", "narration")
+    pm.add_product("fresh", "Mug", "Ceramic mug")
+    project_dir = pm.get_project_path("fresh")
+    history_db = project_dir / "versions" / "history.sqlite3"
+    if history_db.exists():
+        history_db.unlink()
+    assert not history_db.exists()
+
+    ensure_project_media_store(project_dir)
+    img = _img_bytes("PNG", (50, 120, 220))
+    rel = "products/refs/Mug_1.png"
+
+    def _failing_compound_write() -> None:
+        with (
+            project_metadata_lock(project_dir),
+            formal_write_transaction(project_dir / ProjectManager.PROJECT_FILE, project_dir / rel),
+        ):
+            commit_unversioned_media_bytes(project_dir, rel, img, extension=".png")
+            assert get_unversioned_media_locator(project_dir, rel) is not None
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _failing_compound_write()
+
+    assert not (project_dir / rel).exists()
+    assert get_unversioned_media_locator(project_dir, rel) is None
+
+
+def test_plan_asset_file_renames_unifies_nfc_locator_with_nfd_disk_entry(tmp_path: Path) -> None:
+    """归一化不敏感文件系统上磁盘返回 NFD 而 SQLite 存 NFC 时，重命名规划不误报碰撞并指向 SQLite 精确键。"""
+    import unicodedata
+
+    from lib.material.project_media import commit_unversioned_media_bytes
+    from lib.project.asset_rename import AssetRenameFileCollisionError, plan_asset_file_renames
+    from lib.project.asset_types import ASSET_SPECS
+
+    pm = ProjectManager(tmp_path / "projects")
+    pm.create_project("norm")
+    pm.create_project_metadata("norm", "Norm", "Anime", "narration")
+    project_dir = pm.get_project_path("norm")
+
+    nfc_name = unicodedata.normalize("NFC", "Café")
+    nfd_name = unicodedata.normalize("NFD", "Café")
+    assert nfc_name != nfd_name
+
+    img = _img_bytes("PNG", (10, 200, 180))
+    nfc_rel = f"characters/refs/{nfc_name}.png"
+    commit_unversioned_media_bytes(project_dir, nfc_rel, img, extension=".png")
+    (project_dir / nfc_rel).unlink()
+    nfd_path = project_dir / f"characters/refs/{nfd_name}.png"
+    nfd_path.write_bytes(img)
+
+    nfc_path = project_dir / nfc_rel
+    if nfc_path.exists() and nfc_path.samefile(nfd_path):
+        moves = plan_asset_file_renames(project_dir, ASSET_SPECS["character"], nfc_name, "Tea")
+        assert moves == [(nfc_path, project_dir / "characters/refs/Tea.png")]
+    else:
+        with pytest.raises(AssetRenameFileCollisionError):
+            plan_asset_file_renames(project_dir, ASSET_SPECS["character"], nfc_name, "Tea")
+
+
+@pytest.mark.parametrize(
+    "pattern", [r"characters\refs\{}", "characters/refs/./{}", "characters//refs/{}", "characters/tmp/../refs/{}"]
+)
+def test_character_writes_reject_noncanonical_paths(media_env: _Env, pattern: str) -> None:
+    url = "/api/v1/projects/demo/characters"
+    assert (
+        media_env.client.post(url, json={"name": "Bob", "reference_image": pattern.format("Bob.png")}).status_code
+        == 422
+    )
+    assert (
+        media_env.client.patch(f"{url}/Alice", json={"reference_image": pattern.format("Alice.png")}).status_code == 422
+    )
+
+
+@pytest.mark.parametrize("action", ["clear", "patch_new", "patch_same", "upload_new", "upload_same"])
+def test_legacy_character_ref_alias_cleanup(media_env: _Env, action: str) -> None:
+    upload = "/api/v1/projects/demo/upload/character_ref?name=Alice"
+    png = _img_bytes("PNG", (1, 2, 3))
+    old = media_env.client.post(upload, files={"file": ("a.png", png, "image/png")})
+    assert old.status_code == 200
+    rel = old.json()["path"]
+    alias = rel.replace("/Alice", "/./Alice")
+    media_env.pm.update_project("demo", lambda p: p["characters"]["Alice"].update(reference_image=alias))
+    patch_url = "/api/v1/projects/demo/characters/Alice"
+    assert media_env.client.patch(patch_url, json={"reference_image": alias}).status_code == 200
+
+    if action.startswith("upload"):
+        fmt = "PNG" if action == "upload_same" else "JPEG"
+        ext = "png" if fmt == "PNG" else "jpg"
+        payload = _img_bytes(fmt, (3, 2, 1))
+        response = media_env.client.post(upload, files={"file": (f"a.{ext}", payload, f"image/{ext}")})
+    else:
+        value = {"clear": "", "patch_new": "characters/refs/Alice.jpg", "patch_same": rel}[action]
+        response = media_env.client.patch(patch_url, json={"reference_image": value})
+    assert response.status_code == 200, response.text
+    target = media_env.project_dir / rel
+    locator = get_unversioned_media_locator(media_env.project_dir, rel)
+    if action.endswith("_same"):
+        assert target.read_bytes() == (png if action == "patch_same" else _img_bytes("PNG", (3, 2, 1)))
+        assert locator is not None
+    else:
+        assert not target.exists()
+        assert locator is None
+
+
+def test_product_ref_allocation_ignores_superscript_digit(media_env: _Env) -> None:
+    stray = media_env.project_dir / "products/refs/Mug_².png"
+    stray.parent.mkdir(parents=True, exist_ok=True)
+    stray.write_bytes(b"legacy")
+    response = media_env.client.post(
+        "/api/v1/projects/demo/upload/product_ref?name=Mug",
+        files={"file": ("mug.png", _img_bytes("PNG", (1, 2, 3)), "image/png")},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["path"] == "products/refs/Mug_1.png"
+    assert stray.read_bytes() == b"legacy"
+
+
+def test_style_cleanup_failure_preserves_pending_upload(media_env: _Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    png = _img_bytes("PNG", (1, 2, 3))
+    response = media_env.client.post(
+        "/api/v1/projects/demo/style-image", files={"file": ("style.png", png, "image/png")}
+    )
+    assert response.status_code == 200
+    rel = response.json()["style_image"]
+    marker = media_env.project_dir / files.STYLE_UPLOAD_MARKER
+    marker.write_text("pending-upload")
+    project = media_env.project_dir / "project.json"
+    before = project.read_bytes()
+    locator = get_unversioned_media_locator(media_env.project_dir, rel)
+    unlink = Path.unlink
+
+    def fail_cleanup(path: Path, *args, **kwargs):
+        if path == media_env.project_dir / rel:
+            raise PermissionError("style cleanup failed")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_cleanup)
+    assert media_env.client.patch("/api/v1/projects/demo", json={"clear_style_image": True}).status_code == 500
+    assert project.read_bytes() == before
+    assert get_unversioned_media_locator(media_env.project_dir, rel) == locator
+    assert marker.read_text() == "pending-upload"
+
+
+@pytest.mark.parametrize("existing_image", [False, True])
+def test_style_marker_removal_failure_rolls_back_clear(
+    media_env: _Env, monkeypatch: pytest.MonkeyPatch, existing_image: bool
+) -> None:
+    png = _img_bytes("PNG", (1, 2, 3))
+    rel = None
+    locator = None
+    if existing_image:
+        response = media_env.client.post(
+            "/api/v1/projects/demo/style-image", files={"file": ("style.png", png, "image/png")}
+        )
+        assert response.status_code == 200
+        rel = response.json()["style_image"]
+        locator = get_unversioned_media_locator(media_env.project_dir, rel)
+        assert locator is not None
+
+    marker = media_env.project_dir / files.STYLE_UPLOAD_MARKER
+    marker.write_text("pending-upload")
+    project = media_env.project_dir / "project.json"
+    before = project.read_bytes()
+    unlink = Path.unlink
+
+    def fail_marker_removal(path: Path, *args, **kwargs):
+        if path == marker:
+            raise PermissionError("marker removal failed")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_marker_removal)
+    response = media_env.client.patch("/api/v1/projects/demo", json={"clear_style_image": True, "title": "Changed"})
+    assert response.status_code == 500
+    assert marker.read_text() == "pending-upload"
+    assert project.read_bytes() == before
+    if rel is not None:
+        assert (media_env.project_dir / rel).read_bytes() == png
+        assert get_unversioned_media_locator(media_env.project_dir, rel) == locator
+
+
+def _before_end_frame_project_lock(
+    monkeypatch: pytest.MonkeyPatch, project_dir: Path, action: Callable[[], None]
+) -> None:
+    """在剧本锁已获取、正式项目锁尚未获取时运行一次独立的媒体操作。"""
+    script_lock = project_dir / "scripts/.episode_1.json.lock"
+    project_lock = project_dir / ".project.json.lock"
+    acquire = portalocker.Lock.acquire
+    script_locked = False
+
+    def acquire_with_media_operation(lock, *args, **kwargs):
+        nonlocal script_locked
+        path = Path(lock.filename)
+        if script_locked and path == project_lock:
+            script_locked = False
+            action()
+        handle = acquire(lock, *args, **kwargs)
+        if path == script_lock:
+            script_locked = True
+        return handle
+
+    monkeypatch.setattr(portalocker.Lock, "acquire", acquire_with_media_operation)
+
+
+def test_failed_end_frame_replacement_preserves_promoted_file(media_env: _Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    connection_id = media_env.enable_object_storage()
+    url = "/api/v1/projects/demo/shots/E1S01/end-frame/upload?script_file=episode_1.json"
+    png = _img_bytes("PNG", (1, 2, 3))
+    response = media_env.client.post(url, files={"file": ("old.png", png, "image/png")})
+    assert response.status_code == 200
+    rel = response.json()["end_frame_image"]
+    target = media_env.project_dir / rel
+    assert media_env.evict_all_cache() == 1
+    assert not target.exists()
+    holder = ActiveProjectsHolder(media_env.pm.layout)
+    (item,) = media_env.run(holder.enumerate_remote_items(connection_id, OLD_BUCKET))
+
+    def fail_write(path: Path, script: dict) -> None:
+        raise OSError("script write failed")
+
+    manager = ProjectManager(media_env.pm.layout.root, script_writer=fail_write)
+
+    def promote() -> None:
+        assert media_env.run(holder.promote_item(item, png)).promoted
+
+    _before_end_frame_project_lock(monkeypatch, media_env.project_dir, promote)
+    use_project_manager(monkeypatch, manager)
+    failed = media_env.client.post(url, files={"file": ("new.png", _img_bytes("PNG", (4, 5, 6)), "image/png")})
+    assert failed.status_code == 500
+    locator = get_unversioned_media_locator(media_env.project_dir, rel)
+    assert locator is not None
+    assert locator.stored is None
+    assert target.read_bytes() == png
+    assert manager.load_script("demo", "episode_1.json")["segments"][0]["end_frame_image"] == rel
+
+
+@pytest.mark.parametrize("clear", [True, False])
+def test_disappearing_end_frame_cache_does_not_report_missing_script(
+    media_env: _Env, monkeypatch: pytest.MonkeyPatch, clear: bool
+) -> None:
+    media_env.enable_object_storage()
+    url = "/api/v1/projects/demo/shots/E1S01/end-frame"
+    query = "?script_file=episode_1.json"
+    payload = {"file": ("ef.png", _img_bytes("PNG", (1, 2, 3)), "image/png")}
+    initial = media_env.client.post(url + "/upload" + query, files=payload)
+    assert initial.status_code == 200
+    target = media_env.project_dir / initial.json()["end_frame_image"]
+    read_bytes = Path.read_bytes
+    evicted = False
+
+    def evict() -> None:
+        nonlocal evicted
+        if not evicted:
+            evicted = True
+            assert media_env.evict_all_cache() == 1
+            assert not target.exists()
+
+    def evict_before_read(path: Path) -> bytes:
+        if path == target:
+            evict()
+        return read_bytes(path)
+
+    _before_end_frame_project_lock(monkeypatch, media_env.project_dir, evict)
+    monkeypatch.setattr(Path, "read_bytes", evict_before_read)
+    response = (
+        media_env.client.delete(url + query) if clear else media_env.client.post(url + "/upload" + query, files=payload)
+    )
+    assert response.status_code == 200, response.text
+    assert evicted
+    segment = media_env.pm.load_script("demo", "episode_1.json")["segments"][0]
+    rel = initial.json()["end_frame_image"]
+    assert segment["end_frame_image"] == (None if clear else rel)
+    assert (get_unversioned_media_locator(media_env.project_dir, rel) is None) == clear
+    assert target.exists() == (not clear)
